@@ -4,6 +4,15 @@ An end-to-end, multi-service technical interview simulation and automated candid
 
 ---
 
+## TL;DR
+
+- **What it is:** A technical-interview simulator: timed rooms, a multi-language code editor, live recording, and automated scoring.
+- **What I built:** A Node.js gateway with OpenAPI docs, a C++ test-case evaluator running sandboxed code, and NLP scoring of spoken explanations.
+- **Stack:** React 18, TypeScript, Node.js, C++, NLP
+- **Where to look first:** the architecture diagram and the Quickstart below.
+
+---
+
 ## Architecture Diagram
 
 ```mermaid
