@@ -1,0 +1,68 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  evaluator:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Build
+        run: |
+          cmake -S evaluator-service -B evaluator-service/build ${{ runner.os == 'Windows' && '-G "MinGW Makefiles"' || '' }}
+          cmake --build evaluator-service/build -j2
+      - name: Evaluator tests
+        run: ./evaluator-service/build/evaluator_tests
+      - name: Gateway tests
+        working-directory: backend
+        env:
+          REQUIRE_EVALUATOR: '1'
+        run: |
+          npm install --no-audit --no-fund
+          npm test
+
+  nlp:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m unittest -v
+        working-directory: nlp-service
+
+  frontend:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm install --no-audit --no-fund && npm run build
+        working-directory: frontend
+
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker build -t evaluator evaluator-service
+      - name: Run the evaluator tests inside the image
+        run: docker run --rm --cap-drop ALL --memory 2g --pids-limit 512 evaluator ./build/evaluator_tests

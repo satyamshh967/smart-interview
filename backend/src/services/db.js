@@ -7,7 +7,7 @@ import { fileURLToPath } from 'url';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-const DATA_DIR = path.resolve(__dirname, '../../data');
+const DATA_DIR = path.resolve(process.env.DATA_DIR || path.join(__dirname, '../../data'));
 const STORE_PATH = path.resolve(DATA_DIR, 'store.json');
 const PROBLEMS_PATH = path.resolve(__dirname, '../data/problems.json');
 
