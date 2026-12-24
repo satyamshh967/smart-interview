@@ -19,9 +19,58 @@ inline std::string escapeString(const std::string& str) {
         else if (c == '\n') out += "\\n";
         else if (c == '\r') out += "\\r";
         else if (c == '\t') out += "\\t";
+        else if (static_cast<unsigned char>(c) < 0x20) {
+            // Any other control character is invalid inside a JSON string
+            const char* hex = "0123456789abcdef";
+            out += "\\u00";
+            out += hex[(c >> 4) & 0xf];
+            out += hex[c & 0xf];
+        }
         else out += c;
     }
     return out;
+}
+
+/** Index of the quote that closes the string opened at `open`, or json.length() if it never closes. */
+inline size_t stringEnd(const std::string& json, size_t open) {
+    size_t i = open + 1;
+    while (i < json.length() && json[i] != '"') {
+        i += json[i] == '\\' ? 2 : 1;
+    }
+    return i < json.length() ? i : json.length();
+}
+
+/** Parses the 4 hex digits at `pos`. Returns -1 if they aren't there. */
+inline int parseHex4(const std::string& str, size_t pos) {
+    if (pos + 4 > str.length()) return -1;
+    int value = 0;
+    for (size_t i = pos; i < pos + 4; ++i) {
+        const char c = str[i];
+        value <<= 4;
+        if (c >= '0' && c <= '9') value |= c - '0';
+        else if (c >= 'a' && c <= 'f') value |= c - 'a' + 10;
+        else if (c >= 'A' && c <= 'F') value |= c - 'A' + 10;
+        else return -1;
+    }
+    return value;
+}
+
+inline void appendUtf8(std::string& out, unsigned cp) {
+    if (cp < 0x80) {
+        out += static_cast<char>(cp);
+    } else if (cp < 0x800) {
+        out += static_cast<char>(0xC0 | (cp >> 6));
+        out += static_cast<char>(0x80 | (cp & 0x3F));
+    } else if (cp < 0x10000) {
+        out += static_cast<char>(0xE0 | (cp >> 12));
+        out += static_cast<char>(0x80 | ((cp >> 6) & 0x3F));
+        out += static_cast<char>(0x80 | (cp & 0x3F));
+    } else {
+        out += static_cast<char>(0xF0 | (cp >> 18));
+        out += static_cast<char>(0x80 | ((cp >> 12) & 0x3F));
+        out += static_cast<char>(0x80 | ((cp >> 6) & 0x3F));
+        out += static_cast<char>(0x80 | (cp & 0x3F));
+    }
 }
 
 inline std::string unescapeString(const std::string& str) {
@@ -34,6 +83,23 @@ inline std::string unescapeString(const std::string& str) {
             else if (next == 'n') out += '\n';
             else if (next == 'r') out += '\r';
             else if (next == 't') out += '\t';
+            else if (next == 'b') out += '\b';
+            else if (next == 'f') out += '\f';
+            else if (next == 'u' && parseHex4(str, i + 1) >= 0) {
+                unsigned cp = static_cast<unsigned>(parseHex4(str, i + 1));
+                i += 4;
+                if (cp >= 0xD800 && cp < 0xE000) {
+                    // Surrogates are only valid as a high + low pair
+                    const int low = (cp < 0xDC00 && str.compare(i + 1, 2, "\\u") == 0) ? parseHex4(str, i + 3) : -1;
+                    if (low >= 0xDC00 && low < 0xE000) {
+                        cp = 0x10000 + ((cp - 0xD800) << 10) + (static_cast<unsigned>(low) - 0xDC00);
+                        i += 6;
+                    } else {
+                        cp = 0xFFFD;
+                    }
+                }
+                appendUtf8(out, cp);
+            }
             else out += next;
         } else {
             out += str[i];
@@ -54,13 +120,7 @@ inline std::string extractString(const std::string& json, const std::string& key
     size_t start = json.find('"', pos);
     if (start == std::string::npos) return "";
 
-    size_t end = start + 1;
-    while (end < json.length()) {
-        if (json[end] == '"' && json[end - 1] != '\\') break;
-        end++;
-    }
-    if (end > json.length()) return "";
-
+    size_t end = stringEnd(json, start);
     return unescapeString(json.substr(start + 1, end - start - 1));
 }
 
@@ -99,14 +159,13 @@ inline std::vector<ParsedTestCase> extractTestCases(const std::string& json) {
     size_t arrayStart = json.find('[', keyPos);
     if (arrayStart == std::string::npos) return cases;
 
-    // Find matching ']' for arrayStart, ignoring characters inside quotes
+    // Find matching ']' for arrayStart, skipping strings
     size_t arrayEnd = std::string::npos;
-    bool inQuote = false;
     int bracketDepth = 0;
     for (size_t i = arrayStart; i < json.length(); ++i) {
-        if (json[i] == '"' && (i == 0 || json[i - 1] != '\\')) {
-            inQuote = !inQuote;
-        } else if (!inQuote) {
+        if (json[i] == '"') {
+            i = stringEnd(json, i);
+        } else {
             if (json[i] == '[') bracketDepth++;
             else if (json[i] == ']') {
                 bracketDepth--;
@@ -123,11 +182,10 @@ inline std::vector<ParsedTestCase> extractTestCases(const std::string& json) {
     size_t cur = arrayStart + 1;
     while (cur < arrayEnd) {
         size_t objStart = std::string::npos;
-        inQuote = false;
         for (size_t i = cur; i < arrayEnd; ++i) {
-            if (json[i] == '"' && (i == 0 || json[i - 1] != '\\')) {
-                inQuote = !inQuote;
-            } else if (!inQuote && json[i] == '{') {
+            if (json[i] == '"') {
+                i = stringEnd(json, i);
+            } else if (json[i] == '{') {
                 objStart = i;
                 break;
             }
@@ -136,11 +194,10 @@ inline std::vector<ParsedTestCase> extractTestCases(const std::string& json) {
 
         size_t objEnd = std::string::npos;
         int braceDepth = 0;
-        inQuote = false;
         for (size_t i = objStart; i < arrayEnd; ++i) {
-            if (json[i] == '"' && (i == 0 || json[i - 1] != '\\')) {
-                inQuote = !inQuote;
-            } else if (!inQuote) {
+            if (json[i] == '"') {
+                i = stringEnd(json, i);
+            } else {
                 if (json[i] == '{') braceDepth++;
                 else if (json[i] == '}') {
                     braceDepth--;

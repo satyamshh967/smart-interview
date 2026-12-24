@@ -1,0 +1,26 @@
+cmake_minimum_required(VERSION 3.16)
+project(evaluator_service CXX)
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+  set(CMAKE_BUILD_TYPE Release)
+endif()
+
+find_package(Threads REQUIRED)
+add_library(evaluator_options INTERFACE)
+target_compile_options(evaluator_options INTERFACE -Wall -Wextra -Wno-unknown-pragmas)
+target_link_libraries(evaluator_options INTERFACE Threads::Threads)
+if(WIN32)
+  target_link_libraries(evaluator_options INTERFACE ws2_32 psapi)
+endif()
+
+add_executable(evaluator_service src/main.cpp)
+target_link_libraries(evaluator_service PRIVATE evaluator_options)
+
+enable_testing()
+add_executable(evaluator_tests tests/evaluator_tests.cpp)
+target_include_directories(evaluator_tests PRIVATE src)
+target_link_libraries(evaluator_tests PRIVATE evaluator_options)
+add_test(NAME evaluator_tests COMMAND evaluator_tests)

@@ -17,9 +17,7 @@
 #include <windows.h>
 #include <psapi.h>
 #else
-#include <unistd.h>
-#include <sys/wait.h>
-#include <sys/resource.h>
+#include "posix_runner.hpp"
 #endif
 
 #include "json_helper.hpp"
@@ -101,7 +99,7 @@ public:
         }
 
         std::string lang = toLower(language);
-        std::string execCommand;
+        std::vector<std::string> execCommand;
 
         // Pre-compilation / Setup
         if (lang == "python" || lang == "py") {
@@ -109,21 +107,26 @@ public:
             std::ofstream out(srcFile);
             out << code;
             out.close();
-            execCommand = "python \"" + srcFile.string() + "\"";
+            execCommand = {PYTHON, srcFile.string()};
         } else if (lang == "javascript" || lang == "js" || lang == "node") {
             fs::path srcFile = tempDir / "solution.js";
             std::ofstream out(srcFile);
             out << code;
             out.close();
-            execCommand = "node \"" + srcFile.string() + "\"";
+            #ifdef _WIN32
+            execCommand = {"node", srcFile.string()};
+#else
+            // V8 grows its heap lazily; this makes it collect before the process limit is reached
+            execCommand = {"node", "--max-old-space-size=160", srcFile.string()};
+#endif
         } else if (lang == "cpp" || lang == "c++") {
             fs::path srcFile = tempDir / "solution.cpp";
-            fs::path exeFile = tempDir / "solution.exe";
+            fs::path exeFile = tempDir / EXE_NAME;
             std::ofstream out(srcFile);
             out << code;
             out.close();
 
-            std::string compCmd = "g++ -O2 \"" + srcFile.string() + "\" -o \"" + exeFile.string() + "\"";
+            std::vector<std::string> compCmd = {"g++", "-O2", srcFile.string(), "-o", exeFile.string()};
             std::string compErr;
             bool ok = runCompiler(compCmd, tempDir.string(), compErr);
             if (!ok || !fs::exists(exeFile)) {
@@ -132,15 +135,15 @@ public:
                 cleanup(tempDir);
                 return report;
             }
-            execCommand = "\"" + exeFile.string() + "\"";
+            execCommand = {exeFile.string()};
         } else if (lang == "c") {
             fs::path srcFile = tempDir / "solution.c";
-            fs::path exeFile = tempDir / "solution.exe";
+            fs::path exeFile = tempDir / EXE_NAME;
             std::ofstream out(srcFile);
             out << code;
             out.close();
 
-            std::string compCmd = "gcc -O2 \"" + srcFile.string() + "\" -o \"" + exeFile.string() + "\"";
+            std::vector<std::string> compCmd = {"gcc", "-O2", srcFile.string(), "-o", exeFile.string()};
             std::string compErr;
             bool ok = runCompiler(compCmd, tempDir.string(), compErr);
             if (!ok || !fs::exists(exeFile)) {
@@ -149,7 +152,7 @@ public:
                 cleanup(tempDir);
                 return report;
             }
-            execCommand = "\"" + exeFile.string() + "\"";
+            execCommand = {exeFile.string()};
         } else {
             report.status = "COMPILATION_ERROR";
             report.compilationError = "Unsupported language: " + language;
@@ -191,6 +194,14 @@ public:
     }
 
 private:
+#ifdef _WIN32
+    static constexpr const char* PYTHON = "python";
+    static constexpr const char* EXE_NAME = "solution.exe";
+#else
+    static constexpr const char* PYTHON = "python3";
+    static constexpr const char* EXE_NAME = "solution";
+#endif
+
     static std::string toLower(std::string s) {
         std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c){ return std::tolower(c); });
         return s;
@@ -230,6 +241,7 @@ private:
     static constexpr unsigned long long RUN_MEMORY_LIMIT = 256ull * 1024 * 1024;
     static constexpr unsigned long long COMPILE_MEMORY_LIMIT = 1024ull * 1024 * 1024;
     static constexpr unsigned long RUN_PROCESS_LIMIT = 4;      // allows interpreter helpers, blocks fork bombs
+    static constexpr unsigned long RUN_THREAD_LIMIT = 64;      // Linux only; Node.js itself uses about a dozen
     static constexpr unsigned long COMPILE_PROCESS_LIMIT = 8;  // g++ driver + cc1plus + as + ld
     static constexpr int COMPILE_TIMEOUT_MS = 15000;
 
@@ -247,7 +259,8 @@ private:
         bool launched = false;
         bool timedOut = false;
         bool memoryExceeded = false;
-        unsigned long exitCode = 0; // DWORD on Windows
+        bool threadLimitExceeded = false; // Linux only
+        unsigned long exitCode = 0; // DWORD on Windows, 128 + signal on Linux
         std::string stdoutData;
         std::string stderrData;
         long long elapsedMs = 0;
@@ -255,6 +268,16 @@ private:
     };
 
 #ifdef _WIN32
+    /** Joins arguments into a command line. Paths are ours and never contain quotes. */
+    static std::string toCommandLine(const std::vector<std::string>& args) {
+        std::string line;
+        for (const auto& a : args) {
+            if (!line.empty()) line += ' ';
+            line += a.find_first_of(" \\/") == std::string::npos ? a : "\"" + a + "\"";
+        }
+        return line;
+    }
+
     /** Reads a pipe to EOF, keeping at most MAX_CAPTURE_BYTES (the rest is drained and discarded). */
     static void drainPipe(HANDLE h, std::string& out) {
         char buffer[4096];
@@ -281,7 +304,7 @@ private:
      * timeout or completion. stdin is fed and stdout/stderr are drained concurrently,
      * so large inputs/outputs can neither deadlock the runner nor exhaust memory.
      */
-    static RunOutcome runInJob(const std::string& cmd, const std::string& workingDir,
+    static RunOutcome runLimited(const std::vector<std::string>& args, const std::string& workingDir,
                                const std::string& input, int timeoutMs,
                                DWORD processLimit, unsigned long long memoryLimit) {
         RunOutcome out;
@@ -332,7 +355,7 @@ private:
             si.hStdError = hErr_Wr;
             si.dwFlags |= STARTF_USESTDHANDLES;
 
-            std::string cmdCopy = cmd;
+            std::string cmdCopy = toCommandLine(args);
             success = CreateProcessA(NULL, cmdCopy.data(), NULL, NULL, TRUE,
                                      CREATE_SUSPENDED | CREATE_NO_WINDOW, NULL,
                                      workingDir.empty() ? NULL : workingDir.c_str(), &si, &pi);
@@ -408,11 +431,39 @@ private:
         CloseHandle(hJob);
         return out;
     }
+#else
+    static RunOutcome runLimited(const std::vector<std::string>& args, const std::string& workingDir,
+                                 const std::string& input, int timeoutMs,
+                                 unsigned long processLimit, unsigned long long memoryLimit) {
+        posix_runner::Limits limits;
+        limits.timeoutMs = timeoutMs;
+        // Windows caps the number of processes; here submitted code gets none beyond its own
+        limits.allowSubprocesses = processLimit != RUN_PROCESS_LIMIT;
+        limits.threadLimit = limits.allowSubprocesses ? 0 : RUN_THREAD_LIMIT;
+        limits.memoryLimit = memoryLimit;
+        // Node reserves far more address space than it uses, so it can't have this limit
+        limits.addressSpaceLimit = args[0] == "node" ? 0 : std::max(1024ull * 1024 * 1024, memoryLimit * 2);
+        limits.fileSizeLimit = 64ull * 1024 * 1024;
+        limits.maxCaptureBytes = MAX_CAPTURE_BYTES;
+
+        posix_runner::Result r = posix_runner::run(args, workingDir, input, limits);
+        RunOutcome out;
+        out.launched = r.launched;
+        out.timedOut = r.timedOut;
+        out.memoryExceeded = r.memoryExceeded ||
+            (r.signal != 0 && r.stderrData.find("JavaScript heap out of memory") != std::string::npos);
+        out.threadLimitExceeded = r.threadLimitExceeded;
+        out.exitCode = (unsigned long)r.exitCode;
+        out.stdoutData = std::move(r.stdoutData);
+        out.stderrData = std::move(r.stderrData);
+        out.elapsedMs = r.elapsedMs;
+        out.peakMemoryKb = r.peakMemoryKb;
+        return out;
+    }
 #endif
 
-    static bool runCompiler(const std::string& cmd, const std::string& workingDir, std::string& output) {
-#ifdef _WIN32
-        RunOutcome r = runInJob(cmd, workingDir, "", COMPILE_TIMEOUT_MS, COMPILE_PROCESS_LIMIT, COMPILE_MEMORY_LIMIT);
+    static bool runCompiler(const std::vector<std::string>& cmd, const std::string& workingDir, std::string& output) {
+        RunOutcome r = runLimited(cmd, workingDir, "", COMPILE_TIMEOUT_MS, COMPILE_PROCESS_LIMIT, COMPILE_MEMORY_LIMIT);
         if (!r.launched) {
             output = "Failed to launch compilation process";
             return false;
@@ -421,21 +472,20 @@ private:
             output = "Compilation timed out";
             return false;
         }
+        if (r.memoryExceeded) {
+            output = "Compilation exceeded the memory limit";
+            return false;
+        }
         output = r.stderrData + r.stdoutData;
         return r.exitCode == 0;
-#else
-        output = "Compilation is only supported on the Windows evaluator build";
-        return false;
-#endif
     }
 
-    static void runProcessWithLimits(const std::string& cmd,
+    static void runProcessWithLimits(const std::vector<std::string>& cmd,
                                      const std::string& workingDir,
                                      const std::string& input,
                                      int timeoutMs,
                                      TestCaseOutput& result) {
-#ifdef _WIN32
-        RunOutcome r = runInJob(cmd, workingDir, input, timeoutMs, RUN_PROCESS_LIMIT, RUN_MEMORY_LIMIT);
+        RunOutcome r = runLimited(cmd, workingDir, input, timeoutMs, RUN_PROCESS_LIMIT, RUN_MEMORY_LIMIT);
         result.executionTimeMs = r.elapsedMs;
         result.memoryKb = r.peakMemoryKb;
 
@@ -460,6 +510,11 @@ private:
             result.error = "Runtime Error: Memory Limit Exceeded (" + std::to_string(RUN_MEMORY_LIMIT / (1024 * 1024)) + " MB)";
             return;
         }
+        if (r.threadLimitExceeded) {
+            result.passed = false;
+            result.error = "Runtime Error: Thread Limit Exceeded (" + std::to_string(RUN_THREAD_LIMIT) + ")";
+            return;
+        }
         if (r.exitCode != 0) {
             result.passed = false;
             result.error = "Runtime Error (code " + std::to_string(r.exitCode) + "): " + r.stderrData;
@@ -470,9 +525,5 @@ private:
         if (!result.passed && !r.stderrData.empty()) {
             result.error = r.stderrData;
         }
-#else
-        result.passed = false;
-        result.error = "Runtime Error: code execution is only supported on the Windows evaluator build";
-#endif
     }
 };

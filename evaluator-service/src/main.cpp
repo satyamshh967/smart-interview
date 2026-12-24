@@ -12,6 +12,15 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #pragma comment(lib, "ws2_32.lib")
+#else
+#include <arpa/inet.h>
+#include <cerrno>
+#include <csignal>
+#include <netinet/in.h>
+#include <sys/prctl.h>
+#include <sys/socket.h>
+#include <sys/time.h>
+#include <unistd.h>
 #endif
 
 #include "json_helper.hpp"
@@ -23,7 +32,22 @@ constexpr long long MAX_BODY_BYTES = 512 * 1024;
 constexpr size_t MAX_TEST_CASES = 50;
 constexpr int MIN_TIME_LIMIT_MS = 100;
 constexpr int MAX_TIME_LIMIT_MS = 10000;
-constexpr DWORD SOCKET_TIMEOUT_MS = 15000;
+constexpr int SOCKET_TIMEOUT_MS = 15000;
+
+#ifdef _WIN32
+constexpr int SEND_FLAGS = 0;
+static int lastSocketError() { return WSAGetLastError(); }
+#else
+using SOCKET = int;
+constexpr SOCKET INVALID_SOCKET = -1;
+constexpr int SOCKET_ERROR = -1;
+constexpr int SEND_FLAGS = MSG_NOSIGNAL;
+static int lastSocketError() { return errno; }
+static int closesocket(SOCKET s) { return ::close(s); }
+#endif
+
+// Read once at startup, then removed from the environment so submitted code can't inherit it.
+static std::string evaluatorToken;
 
 // At most this many submissions compile/run at once; others wait for a slot.
 static std::counting_semaphore<4> evalSlots(4);
@@ -60,6 +84,16 @@ static bool secureEquals(const std::string& a, const std::string& b) {
     return diff == 0;
 }
 
+static void setSocketTimeouts(SOCKET s) {
+#ifdef _WIN32
+    const DWORD timeout = SOCKET_TIMEOUT_MS;
+#else
+    const timeval timeout{SOCKET_TIMEOUT_MS / 1000, (SOCKET_TIMEOUT_MS % 1000) * 1000};
+#endif
+    setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, (const char*)&timeout, sizeof(timeout));
+    setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, (const char*)&timeout, sizeof(timeout));
+}
+
 void sendResponse(SOCKET clientSocket, int statusCode, const std::string& statusText,
                   const std::string& contentType, const std::string& body) {
     // No CORS headers: only the API gateway (server-to-server) may call this service.
@@ -72,7 +106,12 @@ void sendResponse(SOCKET clientSocket, int statusCode, const std::string& status
              << body;
 
     std::string respStr = response.str();
-    send(clientSocket, respStr.c_str(), (int)respStr.length(), 0);
+    size_t sent = 0;
+    while (sent < respStr.length()) {
+        const int n = (int)send(clientSocket, respStr.data() + sent, (int)(respStr.length() - sent), SEND_FLAGS);
+        if (n <= 0) break; // client went away
+        sent += (size_t)n;
+    }
 }
 
 static void sendError(SOCKET s, int code, const std::string& text, const std::string& message) {
@@ -81,8 +120,7 @@ static void sendError(SOCKET s, int code, const std::string& text, const std::st
 
 void handleClient(SOCKET clientSocket) {
     try {
-        setsockopt(clientSocket, SOL_SOCKET, SO_RCVTIMEO, (const char*)&SOCKET_TIMEOUT_MS, sizeof(SOCKET_TIMEOUT_MS));
-        setsockopt(clientSocket, SOL_SOCKET, SO_SNDTIMEO, (const char*)&SOCKET_TIMEOUT_MS, sizeof(SOCKET_TIMEOUT_MS));
+        setSocketTimeouts(clientSocket);
 
         std::string requestData;
         char buffer[4096];
@@ -90,7 +128,7 @@ void handleClient(SOCKET clientSocket) {
 
         // Read headers (bounded)
         size_t headerEnd = std::string::npos;
-        while ((bytesRead = recv(clientSocket, buffer, sizeof(buffer), 0)) > 0) {
+        while ((bytesRead = (int)recv(clientSocket, buffer, sizeof(buffer), 0)) > 0) {
             requestData.append(buffer, bytesRead);
             headerEnd = requestData.find("\r\n\r\n");
             if (headerEnd != std::string::npos) break;
@@ -130,8 +168,7 @@ void handleClient(SOCKET clientSocket) {
             }
 
             // Optional shared secret: when EVALUATOR_TOKEN is set, only callers presenting it are served.
-            const char* token = std::getenv("EVALUATOR_TOKEN");
-            if (token && *token && !secureEquals(getHeader(headers, "X-Evaluator-Token"), token)) {
+            if (!evaluatorToken.empty() && !secureEquals(getHeader(headers, "X-Evaluator-Token"), evaluatorToken)) {
                 sendError(clientSocket, 403, "Forbidden", "Forbidden");
                 closesocket(clientSocket);
                 return;
@@ -150,7 +187,7 @@ void handleClient(SOCKET clientSocket) {
 
             std::string body = requestData.substr(headerEnd + 4);
             while ((long long)body.length() < contentLength) {
-                bytesRead = recv(clientSocket, buffer, sizeof(buffer), 0);
+                bytesRead = (int)recv(clientSocket, buffer, sizeof(buffer), 0);
                 if (bytesRead <= 0) break;
                 body.append(buffer, bytesRead);
             }
@@ -209,68 +246,77 @@ int main(int argc, char* argv[]) {
     const char* bindEnv = std::getenv("EVALUATOR_BIND");
     std::string bindAddr = (bindEnv && *bindEnv) ? bindEnv : "127.0.0.1";
 
+    if (const char* token = std::getenv("EVALUATOR_TOKEN")) evaluatorToken = token;
+#ifdef _WIN32
+    _putenv_s("EVALUATOR_TOKEN", "");
+
     WSADATA wsaData;
     int iResult = WSAStartup(MAKEWORD(2, 2), &wsaData);
     if (iResult != 0) {
         std::cerr << "WSAStartup failed: " << iResult << std::endl;
         return 1;
     }
-
     SOCKET listenSocket = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+#else
+    unsetenv("EVALUATOR_TOKEN");
+    // Submitted code runs as the same user: keep it out of this process's /proc entry (memory, original environment)
+    prctl(PR_SET_DUMPABLE, 0);
+    SOCKET listenSocket = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, IPPROTO_TCP);
+#endif
     if (listenSocket == INVALID_SOCKET) {
-        std::cerr << "socket failed with error: " << WSAGetLastError() << std::endl;
-        WSACleanup();
+        std::cerr << "socket failed with error: " << lastSocketError() << std::endl;
         return 1;
     }
 
+#ifdef _WIN32
     // Exclusive use: another process can't bind the same port and intercept requests
     BOOL opt = TRUE;
     setsockopt(listenSocket, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, (char*)&opt, sizeof(opt));
+#else
+    // Allows a restart while old connections are in TIME_WAIT; Linux still refuses a second listener
+    int opt = 1;
+    setsockopt(listenSocket, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+#endif
 
-    sockaddr_in service;
-    ZeroMemory(&service, sizeof(service));
+    sockaddr_in service{};
     service.sin_family = AF_INET;
-    service.sin_port = htons(port);
+    service.sin_port = htons((unsigned short)port);
     if (inet_pton(AF_INET, bindAddr.c_str(), &service.sin_addr) != 1) {
         std::cerr << "Invalid EVALUATOR_BIND address: " << bindAddr << std::endl;
         closesocket(listenSocket);
-        WSACleanup();
         return 1;
     }
 
-    if (bind(listenSocket, (SOCKADDR*)&service, sizeof(service)) == SOCKET_ERROR) {
-        std::cerr << "bind failed with error: " << WSAGetLastError() << std::endl;
+    if (bind(listenSocket, (sockaddr*)&service, sizeof(service)) == SOCKET_ERROR) {
+        std::cerr << "bind failed with error: " << lastSocketError() << std::endl;
         closesocket(listenSocket);
-        WSACleanup();
         return 1;
     }
 
     if (listen(listenSocket, SOMAXCONN) == SOCKET_ERROR) {
-        std::cerr << "listen failed with error: " << WSAGetLastError() << std::endl;
+        std::cerr << "listen failed with error: " << lastSocketError() << std::endl;
         closesocket(listenSocket);
-        WSACleanup();
         return 1;
     }
 
-    const char* token = std::getenv("EVALUATOR_TOKEN");
     std::cout << "=================================================" << std::endl;
     std::cout << "  C++ Code Evaluation Engine on " << bindAddr << ":" << port << std::endl;
-    std::cout << "  Process limits: Job Object (time, memory, process count)" << std::endl;
-    std::cout << "  Caller auth:    " << ((token && *token) ? "EVALUATOR_TOKEN required" : "none (loopback only recommended)") << std::endl;
+    std::cout << "  Process limits: time, memory, process count" << std::endl;
+    std::cout << "  Caller auth:    " << (!evaluatorToken.empty() ? "EVALUATOR_TOKEN required" : "none (loopback only recommended)") << std::endl;
     std::cout << "  NOTE: user code is NOT fully sandboxed; run this service under a" << std::endl;
     std::cout << "        dedicated low-privilege account (see README)." << std::endl;
     std::cout << "  Supported: Python, JavaScript, C++, C" << std::endl;
     std::cout << "=================================================" << std::endl;
 
     while (true) {
+#ifdef _WIN32
         SOCKET clientSocket = accept(listenSocket, NULL, NULL);
+#else
+        SOCKET clientSocket = accept4(listenSocket, NULL, NULL, SOCK_CLOEXEC);
+#endif
         if (clientSocket == INVALID_SOCKET) {
             continue;
         }
         std::thread(handleClient, clientSocket).detach();
     }
-
-    closesocket(listenSocket);
-    WSACleanup();
-    return 0;
 }
