@@ -1,6 +1,6 @@
 # Smart Interview Simulation & Evaluation Platform
 
-An end-to-end, multi-service technical interview simulation and automated candidate evaluation platform. The system pairs realistic timed interview rooms, a multi-language coding editor, live camera/mic recording with speech explanation, sandboxed test case execution, and NLP-driven communication scoring.
+An end-to-end, multi-service technical interview simulation and automated candidate evaluation platform. The system pairs realistic timed interview rooms, a multi-language coding editor, live camera/mic recording with speech explanation, test case execution with process limits, and NLP-driven communication scoring.
 
 ---
 
@@ -29,8 +29,8 @@ flowchart TB
     end
 
     subgraph EvaluatorService["C++ Code Evaluation Engine (:8082)"]
-        CppServer["Native C++ HTTP Microservice\n(Winsock2, Socket Server, C++20)"]
-        Sandbox["Process Sandbox Executor\n- Time & Memory Limit Monitor\n- Python, JS, C++, C Runners\n- Test Case Harness (Input/Output Verifier)"]
+        CppServer["Native C++ HTTP Microservice\n(Winsock2 / POSIX sockets, C++20)"]
+        Sandbox["Process Runner\n- Time & Memory Limit Monitor\n- Python, JS, C++, C Runners\n- Test Case Harness (Input/Output Verifier)"]
     end
 
     subgraph NLPService["Python NLP Feedback Engine (:8081)"]
@@ -81,7 +81,7 @@ flowchart TB
 |---|---|
 | **Frontend** | React 18, TypeScript, Vite, Tailwind CSS, Lucide Icons |
 | **API Gateway** | Node.js (v24), Express.js, Swagger UI, ES Modules |
-| **Code Evaluation Engine** | C++ (GCC 16 / C++20), Winsock2, Windows Process API / POSIX |
+| **Code Evaluation Engine** | C++20 (GCC 13+), Windows Job Objects, Linux process groups + seccomp |
 | **NLP Feedback Engine** | Python 3.12, Standard Library HTTP Microservice, Regex NLP Pipelines |
 | **Containerization** | Docker, Docker Compose, Multi-stage Nginx |
 
@@ -130,6 +130,14 @@ This automatically boots all 4 services:
 ### Option 2: Manual Step-by-Step Setup
 
 #### 1. Compile C++ Code Evaluation Engine
+
+Linux (needs `cmake`, `g++`, `python3` and `node`, all as real binaries on `PATH`; version-manager shims that start another process won't work):
+```bash
+cmake -S evaluator-service -B evaluator-service/build && cmake --build evaluator-service/build
+./evaluator-service/build/evaluator_service 8082
+```
+
+Windows (MinGW):
 ```bash
 cd evaluator-service
 g++ -std=c++20 -O2 src/main.cpp -lws2_32 -lpsapi -o evaluator_service.exe
@@ -161,13 +169,31 @@ npm run dev
 ### Option 3: Docker Containerized Deployment
 
 ```bash
-docker-compose up --build
+EVALUATOR_TOKEN=$(openssl rand -hex 32) docker compose up --build
 ```
 Access the application at `http://localhost:3000`.
 
 ---
 
-## Live Demo & Screenshots
+## Tests
+
+```bash
+# Evaluator: JSON parsing, all four languages, time/memory/process limits
+cmake -S evaluator-service -B evaluator-service/build && cmake --build evaluator-service/build
+./evaluator-service/build/evaluator_tests
+
+# Gateway, end to end against the evaluator built above
+cd backend && npm install && npm test
+
+# NLP engine
+cd nlp-service && python3 -m unittest
+```
+
+CI runs these on every push, with the evaluator and gateway tests on both Linux and Windows.
+
+---
+
+## Local URLs
 
 - **Frontend Application**: `http://localhost:3000`
 - **API Documentation & Swagger UI**: `http://localhost:5000/api/docs`
@@ -187,14 +213,15 @@ The evaluator **runs untrusted candidate code**, so the services are locked down
 
 - **Loopback only.** The API gateway, NLP engine and C++ evaluator bind to `127.0.0.1` unless `HOST` / `EVALUATOR_BIND` is set. In Docker Compose only the frontend is published; everything else stays on the private network.
 - **Gateway-only evaluator access.** The evaluator rejects requests without `Content-Type: application/json`, which blocks browser drive-by requests, and sends no CORS headers. When `EVALUATOR_TOKEN` is set, it also requires a matching `X-Evaluator-Token`. `start-all.ps1` / `start-all.bat` generate a fresh token on every launch; Compose requires you to set one: `EVALUATOR_TOKEN=$(openssl rand -hex 32) docker compose up`.
-- **Process limits.** Each compile/run happens in a Windows Job Object with a wall-clock timeout, a 256 MB memory cap (1 GB for compilers), a process-count cap, and whole-tree termination. Output is capped at 64 KB per stream, and the request size, test-case count and number of concurrent evaluations are all bounded.
-- **Not a full sandbox.** Candidate code still runs as the evaluator's OS user and can read files that user can read. For anything beyond local practice, run `evaluator_service.exe` under a dedicated low-privilege local account with no access to the repo or your profile, and block its outbound network access in Windows Firewall.
+- **Process limits.** Each compile/run has a wall-clock timeout, a 256 MB memory cap (1 GB for compilers) and whole-tree termination. On Windows this is a Job Object with a process-count cap. On Linux it is a process group with a seccomp filter: submitted code can't start other processes, open sockets or signal other processes, and is limited to 64 threads. Linux memory use is sampled every 10 ms, so a program can briefly overshoot the cap. Output is capped at 64 KB per stream, and the request size, test-case count and number of concurrent evaluations are all bounded.
+- **Not a full sandbox.** Candidate code still runs as the evaluator's OS user and can read files that user can read. For anything beyond local practice, use the Docker image, which runs as a non-root user with nothing else in the container, or run the evaluator under a dedicated low-privilege account with no access to the repo or your profile. On Windows, also block its outbound network access in Windows Firewall.
 - **Hidden tests stay hidden.** Hidden test inputs and outputs never leave the gateway; clients only see pass/fail and timing.
 
 | Variable | Service | Default | Purpose |
 |---|---|---|---|
 | `HOST` | gateway, NLP | `127.0.0.1` | Bind address (`0.0.0.0` in containers) |
 | `EVALUATOR_BIND` | evaluator | `127.0.0.1` | Bind address |
+| `DATA_DIR` | gateway | `backend/data` | Where `store.json` is kept |
 | `EVALUATOR_TOKEN` | evaluator, gateway | _(unset)_ | Shared secret for `/evaluate` |
 | `CORS_ORIGINS` | gateway | _(unset = CORS off)_ | Comma-separated allowed origins, if a separate-origin client is needed |
 | `EVAL_RATE_LIMIT_PER_MIN` | gateway | `20` | Per-IP limit for code evaluation |
@@ -208,7 +235,7 @@ Health probes: `/api/health/live` (process up) and `/api/health/ready` (evaluato
 
 ## Performance Notes
 
-- **C++ Execution Engine**: Process sandboxing executes user code in temporary isolated workspaces with strict timeout thresholds (default 3500ms) and peak working set memory measurement. Submissions execute in sub-millisecond to tens-of-milliseconds ranges.
+- **C++ Execution Engine**: Each submission runs in its own temporary directory with a 3500 ms limit per test case, and reports its run time and peak memory. Small programs take tens of milliseconds, most of it interpreter or compiler start-up.
 - **Python NLP Pipeline**: Fast lexical and structural pattern matching without heavyweight warm-up overhead, returning structured feedback within 10–25ms.
 - **Zero External DB Overhead**: Embedded persistent store ensures instant zero-configuration boot times without requiring external database setups.
 
@@ -217,5 +244,5 @@ Health probes: `/api/health/live` (process up) and `/api/health/ready` (evaluato
 ## Resume Highlights
 
 - **Built end-to-end interview simulation system**: Designed and developed a distributed technical interview platform with timed simulation rooms, code execution consoles, and automated evaluation scorecards.
-- **Automated evaluation using multi-language services**: Built a high-performance C++ process sandboxing service for sub-millisecond code execution and a Python NLP microservice for real-time candidate verbal reasoning and Big-O articulation analysis.
+- **Automated evaluation using multi-language services**: Built a C++ service that runs submissions in four languages under time, memory and process limits on Windows and Linux, and a Python NLP microservice for real-time candidate verbal reasoning and Big-O articulation analysis.
 - **Architected full-stack distributed system**: Integrated React 18, Node.js API Gateway, C++20 engine, and Python 3.12 services containerized with Docker and documented via OpenAPI 3.0 / Swagger UI.
