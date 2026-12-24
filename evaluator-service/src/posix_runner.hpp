@@ -183,6 +183,14 @@ inline bool setLimit(int resource, unsigned long long value) {
     return ::setrlimit(static_cast<__rlimit_resource>(resource), &limit) == 0;
 }
 
+/** Same stack size on every host, so recursion depth and thread stacks don't depend on its ulimit. */
+inline bool setStackLimit(rlim_t value) {
+    rlimit limit;
+    if (::getrlimit(RLIMIT_STACK, &limit) != 0) return false;
+    limit.rlim_cur = std::min(value, limit.rlim_max);
+    return ::setrlimit(RLIMIT_STACK, &limit) == 0;
+}
+
 /** Child side of the fork. Only async-signal-safe calls: other threads may have held locks. */
 [[noreturn]] inline void execChild(const char* program, char* const argv[], char* const envp[],
                                    const char* workingDir, int in, int out, int err, int errorPipe,
@@ -195,6 +203,7 @@ inline bool setLimit(int resource, unsigned long long value) {
               ::chdir(workingDir) == 0 &&
               setLimit(RLIMIT_CORE, 0) &&
               setLimit(RLIMIT_NOFILE, 128) &&
+              setStackLimit(8ull * 1024 * 1024) &&
               setLimit(RLIMIT_FSIZE, limits.fileSizeLimit) &&
               (limits.addressSpaceLimit == 0 || setLimit(RLIMIT_AS, limits.addressSpaceLimit));
 

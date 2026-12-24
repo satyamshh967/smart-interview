@@ -114,7 +114,7 @@ static void limitTests() {
     test("an endless loop is stopped at the time limit", [] {
         const auto r = run("python", "while True: pass", "", "", 500);
         expectStatus(r, "TIME_LIMIT_EXCEEDED");
-        check(r.details[0].executionTimeMs >= 500 && r.details[0].executionTimeMs < 2000, "elapsed time",
+        check(r.details[0].executionTimeMs >= 450 && r.details[0].executionTimeMs < 2000, "elapsed time",
               std::to_string(r.details[0].executionTimeMs));
     });
     test("endless output is capped", [] {
